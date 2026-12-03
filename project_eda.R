@@ -13,17 +13,18 @@ library(tidyverse)
 
 # Import data
 # Dataframe source: https://www.kaggle.com/datasets/blastchar/telco-customer-churn/data
-df <- na.omit(read.csv("telco_customer_churn_df.csv"))
+df <- na.omit(read.csv("telco_customer_churn_df.csv", stringsAsFactors = TRUE))
 
 # Data cleaning
 df_clean <- df %>%
   select(-customerID) %>%
   rename(Gender = gender, Tenure = tenure) %>%
-  mutate(SeniorCitizen = case_when(
-    SeniorCitizen == 1 ~ "Yes", 
-    SeniorCitizen == 0 ~ "No"
-  )) %>%
-  mutate(across(where(is.character), as_factor))
+  mutate(
+    SeniorCitizen = case_when(
+      SeniorCitizen == 1 ~ "Yes", 
+      SeniorCitizen == 0 ~ "No"
+    )
+  )
 
 # Write cleaned data to a CSV
 write.csv(df_clean, file = "df_clean.csv", row.names = FALSE)
@@ -70,3 +71,18 @@ ggplot(df_clean, aes(x = Churn, y = TotalCharges, fill = Churn)) +
 ggplot(df_clean, aes(x = Churn, fill = PaymentMethod)) +
   geom_bar(position = "dodge", color = "black") +
   labs(title = "Churn by Payment Method", x = "Churn", y = "Count", fill = "Payment Method")
+
+# Checking the distribution of `Monthly Charges`
+ggplot(df_clean, aes(x = MonthlyCharges)) + 
+  geom_histogram() + 
+  labs(title = "Monthly Charges Distribution", x = "Monthly Charges", y = "Count")
+
+# Checking the distribution of `Total Charges`
+ggplot(df_clean, aes(x = TotalCharges)) + 
+  geom_histogram() + 
+  labs(title = "Total Charges Distribution", x = "Total Charges", y = "Count")
+
+# Checking the distribution of `Tenure`
+ggplot(df_clean, aes(x = Tenure)) + 
+  geom_histogram() + 
+  labs(title = "Tenure Charges Distribution", x = "Tenure Charges", y = "Count")
