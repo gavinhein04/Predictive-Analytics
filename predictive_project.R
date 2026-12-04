@@ -17,6 +17,7 @@ library(MASS)           # For stepwise selection
 library(naivebayes)     # For Naive Bayes
 library(pROC)           # For plotting the ROC curve
 library(randomForest)   # For random forest
+library(recipes)        # For the `recipe` function
 library(rpart.plot)     # For the `rpart.plot()` function
 library(tidyverse)      # For data cleaning
 
@@ -25,6 +26,20 @@ set.seed(1)
 
 # Import original dataset
 df <- read.csv("telco_customer_churn_df.csv", stringsAsFactors = TRUE)
+
+# Check for NAs in each column
+check_nas <- colSums(is.na(df))
+
+# Check found NAs
+df %>% 
+  filter(is.na(TotalCharges)) %>%
+  select(TotalCharges, MonthlyCharges, tenure, Churn)
+
+# Check the distribution of `Churn`
+ggplot(df, aes(x = Churn)) + 
+  geom_bar(fill = "steelblue") + 
+  geom_text(stat = "count", aes(label = after_stat(count)), vjust = 1.5, color = "white") + 
+  labs(title = "Churn Distribution", x = "Churn", y = "Count")
 
 # Convert "No internet service" and "No phone service" to "No" in order to remove linear dependence
 collapse_no_service <- function(f) {
@@ -55,30 +70,21 @@ train_full <- df_clean[train_index, ]
 test_full <- df_clean[-train_index, ]
 
 # -----------------------------------------------------------------------------
-# Data Version 1: Categorical Variables Encoded as Numeric Dummy Variables
-# -----------------------------------------------------------------------------
-# Convert train and test sets to design matrices
-x_train_mat <- model.matrix(Churn ~ ., data = train_full)
-x_test_mat <- model.matrix(Churn ~ ., data = test_full)
-
-# Confirm that there are no linear combinations in the train design matrix
-stopifnot(is.null(findLinearCombos(x_train_mat)$remove))
-
-# Confirm that the train and test design matrices have the same columns in the same order
-stopifnot(identical(colnames(x_train_mat), colnames(x_test_mat)))
-
-# Remove the intercept and append the response variable
-train_num <- data.frame(x_train_mat[, -1], Churn = train_full$Churn)
-test_num  <- data.frame(x_test_mat[, -1], Churn = test_full$Churn)
-
-# -----------------------------------------------------------------------------
-# Data Version 2: Categorical Variables Encoded as Factors
+# Data Version 1: Categorical Variables Encoded as Factors
 # -----------------------------------------------------------------------------
 # Get training and testing dataframes and vectors from the dataset instead of design matrices to keep categorical variables as factors
 x_train_fac <- train_full %>% select(-Churn)
 x_test_fac  <- test_full  %>% select(-Churn)
 y_train_fac <- train_full$Churn
 y_test_fac  <- test_full$Churn
+
+# -----------------------------------------------------------------------------
+# Data Version 2: Categorical Variables One-Hot Encoded
+# -----------------------------------------------------------------------------
+# Center and scale numeric variables only, and one-hot encode factors
+rec <- recipe(Churn ~ ., data = train_full) %>%
+  step_normalize(Tenure, MonthlyCharges, TotalCharges) %>%
+  step_dummy(all_nominal_predictors(), one_hot = TRUE)
 
 # -----------------------------------------------------------------------------
 # Set Up Cross-Validation and Model Evaluation
@@ -206,17 +212,19 @@ grid_lasso <- expand.grid(
 # Implement lasso regression
 set.seed(1)
 mod_lasso <- train(
-  Churn ~ .,  
-  data = train_num, 
+  rec, 
+  data = train_full, 
   method = "glmnet", 
   family = "binomial", 
   trControl = tr_control, 
   tuneGrid = grid_lasso, 
-  preProcess = c("center", "scale"), 
-  metric = "ROC"
+  metric = "ROC", 
+  standardize = FALSE
 )
 print(mod_lasso)
 mod_lasso_results <- mod_lasso$results
+plot(mod_lasso)
+mod_lasso_best_lambda <- mod_lasso$bestTune$lambda
 
 # -----------------------------------------------------------------------------
 # 5) Ridge
@@ -229,17 +237,19 @@ grid_ridge <- expand.grid(
 # Implement ridge regression
 set.seed(1)
 mod_ridge <- train(
-  Churn ~ .,  
-  data = train_num, 
+  rec, 
+  data = train_full, 
   method = "glmnet", 
   family = "binomial", 
   trControl = tr_control, 
   tuneGrid = grid_ridge, 
-  preProcess = c("center", "scale"), 
-  metric = "ROC"
+  metric = "ROC", 
+  standardize = FALSE
 )
 print(mod_ridge)
 mod_ridge_results <- mod_ridge$results
+plot(mod_ridge)
+mod_ridge_best_lambda <- mod_ridge$bestTune$lambda
 
 # -----------------------------------------------------------------------------
 # 6) Decision Tree
@@ -337,13 +347,13 @@ grid_svc <- expand.grid(
 # Implement Support Vector Classifier
 set.seed(1)
 mod_svc <- train(
-  Churn ~ ., 
-  data = train_num, 
+  rec, 
+  data = train_full, 
   method = "svmLinear2", 
   trControl = tr_control, 
   tuneGrid = grid_svc, 
-  preProcess = c("center", "scale"), 
-  metric = "ROC"
+  metric = "ROC", 
+  scale = FALSE
 )
 print(mod_svc)
 mod_svc_results <- mod_svc$results
@@ -374,7 +384,7 @@ models_list <- list(
   "Boosting" = mod_boosting, 
   "SVC" = mod_svc
 )
-metrics_df <- imap_dfr(models_list, get_mod_results_df)
+all_metrics_df <- imap_dfr(models_list, get_mod_results_df)
 
 res <- resamples(list(
   Logistic_Full_Model = mod_logistic, 
@@ -399,78 +409,117 @@ bwplot(res, metric = "ROC")
 diffs <- diff(res)
 # dotplot(diffs, metric = "ROC")
 summary(diffs)
-ROC_diffs <- summary(diffs)$table$ROC
 
-metrics_df <- metrics_df %>% mutate(CV_AUC_SE = CV_AUC_SD / sqrt(fold_num))
-best_row   <- metrics_df[which.max(metrics_df$CV_AUC), ]
+ROC_diffs_raw <- summary(diffs)$table$ROC
+ROC_diffs <- matrix(
+  as.numeric(ROC_diffs_raw),
+  nrow = nrow(ROC_diffs_raw),
+  dimnames = dimnames(ROC_diffs_raw)
+)
+
+all_metrics_df <- all_metrics_df %>% mutate(CV_AUC_SE = CV_AUC_SD / sqrt(fold_num))
+best_row <- all_metrics_df[which.max(all_metrics_df$CV_AUC), ]
 best_method <- best_row$Method
-method_names <- c("Logistic (Full Model)", "Logistic (Stepwise Model)", "Naive Bayes", 
+method_names <- c("Logistic (Full Model)", "Logistic (Stepwise Model)", "Naive Bayes",
                   "Lasso", "Ridge", "Decision Tree", "Bagging", "Random Forest", "Boosting", "SVC")
 best_idx <- match(best_method, method_names)
+other_idx <- setdiff(seq_along(method_names), best_idx)
 
-best_p_values_vec_1 <- as.numeric(ROC_diffs[best_method, seq_len(best_idx - 1)])
-best_p_values_vec_2 <- as.numeric(ROC_diffs[-(1:best_idx), best_method])
-best_p_values_vec_combined <- c(best_vec_1, best_vec_2)
+# Extract the p-values and mean differences from `summary(diffs)`
+p_vals <- sapply(other_idx, function(j) if (j < best_idx) ROC_diffs[best_idx, j] else ROC_diffs[j, best_idx])
+mean_diff <- sapply(other_idx, function(j) if (j < best_idx) -ROC_diffs[j, best_idx] else ROC_diffs[best_idx, j])
 
-best_mean_diff_vec_1 <- as.numeric(ROC_diffs[seq_len(best_idx - 1), best_method])
-best_mean_diff_vec_2 <- as.numeric(ROC_diffs[best_method, -(1:best_idx)])
-best_mean_diff_vec_combined <- c(best_mean_diff_vec_1, best_mean_diff_vec_2)
+best_metrics_df <- data.frame(
+  Method = method_names[other_idx],
+  P_Value = p_vals,
+  Mean_Difference_Best_Minus_Other = mean_diff
+)
+candidates_zero_true_diff <- best_metrics_df[best_metrics_df$P_Value > 0.05, ]
 
-best_metrics_df <- data.frame("Methods" = method_names[-best_idx], 
-                              "P_Value" = best_p_values_vec_combined, 
-                              "Mean_Difference" = best_mean_diff_vec_combined)
-zero_true_diff <- best_metrics_df[best_metrics_df$P_Value > 0.05, ]
+# Number of coefficients in candidate models
+num_coef_mod_logistic <- length(coef(mod_logistic$finalModel)) - 1
+num_coef_mod_stepwise <- length(coef(mod_stepwise$finalModel)) - 1
+num_coef_mod_lasso <- sum(coef(mod_lasso$finalModel, s = mod_lasso$bestTune$lambda) != 0) - 1
+num_coef_mod_ridge <- sum(coef(mod_ridge$finalModel, s = mod_ridge$bestTune$lambda) != 0) - 1
 
-num_coef_mod_logistic <- length(coef(mod_logistic$finalModel))
-num_coef_mod_stepwise <- length(coef(mod_stepwise$finalModel))
-num_coef_mod_lasso <- length(coef(mod_lasso$finalModel, s = mod_lasso$bestTune$lambda))
-
-# Using the one-standard-error rule (across model families) to determine the best model
+# Using the one-standard-error rule (across model families) to help determine the best model
 auc_cutoff <- best_row$CV_AUC - best_row$CV_AUC_SE
-candidates <- metrics_df %>% filter(CV_AUC >= auc_cutoff)
-# Choose the candidate model that is the simplest.
+candidates_one_se <- all_metrics_df %>% filter(CV_AUC >= auc_cutoff)
 
-# Logistic (stepwise) wins for its simplicity and interpretability.
+# Find the candidate models in which we lack evidence suggesting a difference in model performance from the "best" model
+zero_true_diff_methods <- union(best_method, candidates_zero_true_diff$Method)
+
+# Get the number of coefficients for models whose coefficients can be compared
+num_coefs <- c(num_coef_mod_logistic, num_coef_mod_stepwise, NA, num_coef_mod_lasso, num_coef_mod_ridge, rep(NA, 5))
+interpretability_rank <- data.frame("Rank" = c(2, 1, 1, 1, 1, 3, 4, 4, 4, 5), 
+                                    "Method" = method_names, 
+                                    "Num_Coefs" = num_coefs)
+# Find the most interpretable models of the final candidate models
+final_candidates_df <- interpretability_rank %>% filter(Method %in% zero_true_diff_methods, Rank == 1)
+
+# Check if models besides logistic (full), logistic (stepwise), lasso, and ridge remain in the running
+no_mods_without_coef <- !anyNA(final_candidates_df$Num_Coefs)
+stopifnot(no_mods_without_coef)
+
+# If the condition passes, get the model with the fewest coefficients (and account for ties)
+final_mod_name <- final_candidates_df[which(final_candidates_df$Num_Coef == min(final_candidates_df$Num_Coef)), ]$Method
+stopifnot(length(final_mod_name) == 1)
+print(paste0(final_mod_name, " is chosen for its interpretability."))
 
 # -----------------------------------------------------------------------------
 # Make predictions using the chosen model and the test set
 # -----------------------------------------------------------------------------
-# # Rename the chosen model to `final_mod`
-# final_mod <- mod_logistic_2
-# 
-# # Get predicted probabilities
-# pred_prob_final_mod <- predict(
-#   final_mod,
-#   newdata = test_reduced,
-#   type = "prob"
-# )
-# # Get predicted classes
-# pred_class_final_mod <- factor(
-#   ifelse(pred_prob_final_mod[, "Yes"] > 0.5, "Yes", "No"),
-#   levels = levels(test_reduced$Churn)
-# )
-# 
-# # Plot the test ROC curve
-# roc_obj_final_mod <- roc(
-#   response = test_reduced$Churn,
-#   predictor = pred_prob_final_mod[, "Yes"],
-#   levels = c("No", "Yes")
-# )
-# plot(roc_obj_final_mod, main = "Test ROC Curve", print.auc = TRUE)
-# 
-# # Get the test AUC
-# auc_test_final_mod <- as.numeric(auc(roc_obj_final_mod))
-# 
-# # Create and show the confusion matrix
-# cm_final_mod <- confusionMatrix(
-#   data = pred_class_final_mod,
-#   reference = test_reduced$Churn,
-#   positive = "Yes"
-# )
-# cm_final_mod
-# 
-# # Get the test accuracy
-# accuracy_test_final_mod <- as.numeric(cm_final_mod$overall['Accuracy'])
+# Rename the chosen model to `final_mod`
+final_mod <- models_list[[final_mod_name]]
 
-# # Get saved objects back into the environment
-# load("my_workspace.RData")
+# Prepare test data
+test_final_mod <- x_test_fac
+test_final_mod$Churn <- y_test_fac
+
+# Tune the prediction threshold using out-of-fold predictions
+out_of_fold <- final_mod$pred
+roc_cv <- roc(out_of_fold$obs, out_of_fold$Yes, levels = c("No", "Yes"), direction = "<")
+best_threshold <- coords(roc_cv, x = "best", best.method = "youden", ret = "threshold")
+
+# Get predicted probabilities
+pred_prob_final_mod <- predict(
+  final_mod,
+  newdata = test_final_mod,
+  type = "prob"
+)
+# Get predicted classes
+pred_class_final_mod <- factor(
+  ifelse(pred_prob_final_mod[, "Yes"] > best_threshold$threshold[1], "Yes", "No"),
+  levels = levels(test_final_mod$Churn)
+)
+
+# Plot the test ROC curve
+roc_obj_final_mod <- roc(
+  response = test_final_mod$Churn, 
+  predictor = pred_prob_final_mod[, "Yes"], 
+  levels = c("No", "Yes"), 
+  direction = "<"
+)
+plot(roc_obj_final_mod, main = "Test ROC Curve", print.auc = TRUE)
+
+# Create and show the confusion matrix
+cm_final_mod <- confusionMatrix(
+  data = pred_class_final_mod,
+  reference = test_final_mod$Churn,
+  positive = "Yes", 
+  mode = "everything"
+)
+cm_final_mod
+
+# Sensitivity (true positive rate): Of everyone who actually churned, how many did the model flag as a churner?
+# Specificity (true negative rate): Of everyone who actually didn't churn, how many did the model flag as not being a churner?
+# Precision (correct positive predictions fraction): Of everyone who the model flagged as churners, how many actually are churners?
+# Recall: Synonymous with sensitivity
+
+# Get the test AUC
+auc_test_final_mod <- as.numeric(auc(roc_obj_final_mod))
+auc_test_final_mod
+
+# Display 95% confidence interval for test AUC
+auc_ci <- ci.auc(roc_obj_final_mod, method = "delong", conf.level = 0.95)
+auc_ci
