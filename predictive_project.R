@@ -12,6 +12,8 @@ library(e1071)          # For SVC
 library(gbm)            # For boosting
 library(glmnet)         # For lasso and ridge
 library(ipred)          # For bagging
+library(kableExtra)     # For saving table output
+library(knitr)          # For saving table output
 library(lattice)        # For the `bwplot()` function
 library(MASS)           # For stepwise selection
 library(naivebayes)     # For Naive Bayes
@@ -400,13 +402,13 @@ res <- resamples(list(
 ))
 # View the five-number summary of the models' AUCs across the folds
 summary(res, metric = "ROC")
-bwplot(res, metric = "ROC")
+bwplot(res, metric = "ROC")   # Figure 1 in the report
 
 # -----------------------------------------------------------------------------
 # Determine the "Best" Model
 # -----------------------------------------------------------------------------
-# View the means of the differences in ROC between the models and across the folds
-diffs <- diff(res)
+# View the means of the differences in AUC between the models and across the folds
+diffs <- diff(res, adjustment = "none")
 # dotplot(diffs, metric = "ROC")
 summary(diffs)
 
@@ -416,8 +418,16 @@ ROC_diffs <- matrix(
   nrow = nrow(ROC_diffs_raw),
   dimnames = dimnames(ROC_diffs_raw)
 )
-
 all_metrics_df <- all_metrics_df %>% mutate(CV_AUC_SE = CV_AUC_SD / sqrt(fold_num))
+
+# Save table output for report
+all_metrics_df_filtered <- all_metrics_df %>%
+  select(Method, CV_AUC, CV_AUC_SD) %>%
+  mutate(across(where(is.numeric), ~ round(.x, digits = 4))) %>%
+  arrange(desc(CV_AUC))
+tab_2 <- kable(all_metrics_df_filtered, format = "latex", booktabs = TRUE)
+cat(tab_2, file = "table_2.tex")
+
 best_row <- all_metrics_df[which.max(all_metrics_df$CV_AUC), ]
 best_method <- best_row$Method
 method_names <- c("Logistic (Full Model)", "Logistic (Stepwise Model)", "Naive Bayes",
@@ -434,35 +444,60 @@ best_metrics_df <- data.frame(
   P_Value = p_vals,
   Mean_Difference_Best_Minus_Other = mean_diff
 )
-candidates_zero_true_diff <- best_metrics_df[best_metrics_df$P_Value > 0.05, ]
+best_metrics_df$P_Adj <- p.adjust(best_metrics_df$P_Value, method = "bonferroni")
 
-# Number of coefficients in candidate models
-num_coef_mod_logistic <- length(coef(mod_logistic$finalModel)) - 1
-num_coef_mod_stepwise <- length(coef(mod_stepwise$finalModel)) - 1
-num_coef_mod_lasso <- sum(coef(mod_lasso$finalModel, s = mod_lasso$bestTune$lambda) != 0) - 1
-num_coef_mod_ridge <- sum(coef(mod_ridge$finalModel, s = mod_ridge$bestTune$lambda) != 0) - 1
+# Save table output for report
+best_metrics_df_filtered <- best_metrics_df %>%
+  select(Method, P_Adj) %>%
+  mutate(across(where(is.numeric), ~ round(.x, digits = 4))) %>%
+  arrange(desc(P_Adj))
+tab_3 <- kable(best_metrics_df_filtered, format = "latex", booktabs = TRUE)
+cat(tab_3, file = "table_3.tex")
 
-# Using the one-standard-error rule (across model families) to help determine the best model
-auc_cutoff <- best_row$CV_AUC - best_row$CV_AUC_SE
-candidates_one_se <- all_metrics_df %>% filter(CV_AUC >= auc_cutoff)
+candidates_zero_true_diff <- best_metrics_df[best_metrics_df$P_Adj > 0.05, ]
 
 # Find the candidate models in which we lack evidence suggesting a difference in model performance from the "best" model
 zero_true_diff_methods <- union(best_method, candidates_zero_true_diff$Method)
 
-# Get the number of coefficients for models whose coefficients can be compared
-num_coefs <- c(num_coef_mod_logistic, num_coef_mod_stepwise, NA, num_coef_mod_lasso, num_coef_mod_ridge, rep(NA, 5))
-interpretability_rank <- data.frame("Rank" = c(2, 1, 1, 1, 1, 3, 4, 4, 4, 5), 
+# Find the variables that are in the logistic and stepwise models
+vars <- names(x_train_fac)
+n_vars_logistic <- length(attr(terms(mod_logistic$finalModel), "term.labels"))
+n_vars_stepwise <- length(attr(terms(mod_stepwise$finalModel), "term.labels"))
+
+# Find variables with at least one nonzero coefficient for lasso and ridge
+vars_used_glmnet <- function(mod) {
+  cf <- as.matrix(coef(mod$finalModel, s = mod$bestTune$lambda))
+  nz <- setdiff(rownames(cf)[cf[, 1] != 0], "(Intercept)")
+  sum(sapply(vars, function(v) any(nz == v | startsWith(nz, paste0(v, "_")))))
+}
+n_vars_lasso <- vars_used_glmnet(mod_lasso)
+n_vars_ridge <- vars_used_glmnet(mod_ridge)
+
+# Find variables that stepwise dropped
+kept_stepwise <- attr(terms(mod_stepwise$finalModel), "term.labels")
+dropped_stepwise <- setdiff(vars, kept_stepwise)
+
+# Find variables that lasso dropped
+vars_dropped_glmnet <- function(mod) {
+  cf <- as.matrix(coef(mod$finalModel, s = mod$bestTune$lambda))
+  nz <- setdiff(rownames(cf)[cf[, 1] != 0], "(Intercept)")
+  used <- sapply(vars, function(v) any(nz == v | startsWith(nz, paste0(v, "_"))))
+  vars[!used]
+}
+dropped_lasso <- vars_dropped_glmnet(mod_lasso)
+
+# Rank all models by interpretability
+interpretability_rank <- data.frame("Rank" = c(2, 1, 2, 1, 1, 3, 4, 4, 4, 3), 
                                     "Method" = method_names, 
-                                    "Num_Coefs" = num_coefs)
+                                    "Num_Vars" = c(n_vars_logistic, n_vars_stepwise, NA, n_vars_lasso, n_vars_ridge, rep(NA, 5)))
 # Find the most interpretable models of the final candidate models
 final_candidates_df <- interpretability_rank %>% filter(Method %in% zero_true_diff_methods, Rank == 1)
 
 # Check if models besides logistic (full), logistic (stepwise), lasso, and ridge remain in the running
-no_mods_without_coef <- !anyNA(final_candidates_df$Num_Coefs)
-stopifnot(no_mods_without_coef)
+stopifnot(!anyNA(final_candidates_df$Num_Vars))
 
 # If the condition passes, get the model with the fewest coefficients (and account for ties)
-final_mod_name <- final_candidates_df[which(final_candidates_df$Num_Coef == min(final_candidates_df$Num_Coef)), ]$Method
+final_mod_name <- final_candidates_df[which(final_candidates_df$Num_Vars == min(final_candidates_df$Num_Vars)), ]$Method
 stopifnot(length(final_mod_name) == 1)
 print(paste0(final_mod_name, " is chosen for its interpretability."))
 
@@ -500,7 +535,7 @@ roc_obj_final_mod <- roc(
   levels = c("No", "Yes"), 
   direction = "<"
 )
-plot(roc_obj_final_mod, main = "Test ROC Curve", print.auc = TRUE)
+plot(roc_obj_final_mod, main = "Test ROC Curve", print.auc = TRUE)   # Figure 2 in the report
 
 # Create and show the confusion matrix
 cm_final_mod <- confusionMatrix(
@@ -511,10 +546,19 @@ cm_final_mod <- confusionMatrix(
 )
 cm_final_mod
 
-# Sensitivity (true positive rate): Of everyone who actually churned, how many did the model flag as a churner?
-# Specificity (true negative rate): Of everyone who actually didn't churn, how many did the model flag as not being a churner?
-# Precision (correct positive predictions fraction): Of everyone who the model flagged as churners, how many actually are churners?
-# Recall: Synonymous with sensitivity
+# For exporting confusion matrix to report
+kable(cm_final_mod$table, format = "latex", booktabs = TRUE, caption = "Confusion Matrix") %>%
+  add_header_above(c("Predicted" = 1, "Actual" = ncol(cm_final_mod$table)))
+
+# For exporting confusion matrix metrics to report
+cm_final_mod_metrics <- c(cm_final_mod$overall[c("Accuracy")], 
+                          cm_final_mod$byClass[c("Sensitivity", "Specificity", "Precision")])
+cm_final_mod_metrics_df <- data.frame(
+  Metric = names(cm_final_mod_metrics),
+  Value = round(as.numeric(cm_final_mod_metrics), 4)
+)
+kable(cm_final_mod_metrics_df, format = "latex", booktabs = TRUE, row.names = FALSE) %>%
+  kable_styling(latex_options = "hold_position")
 
 # Get the test AUC
 auc_test_final_mod <- as.numeric(auc(roc_obj_final_mod))
